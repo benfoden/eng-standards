@@ -30,3 +30,19 @@ memory — APIs drift.
   file you're editing, not like a different author dropped in.
 - **No dead weight.** Don't add deps, abstractions, or placeholder code "for later." Add
   it when the need is real. Less is more.
+
+## Formatting and Linting
+
+Auto-format and lint on save — **non-negotiable, humans and agents alike.** Style is never a
+review comment and never a manual debate; the tools own it.
+
+- **Format with Prettier, lint with ESLint** (or the stack's equivalent — `gofmt`, `ruff`,
+  `rustfmt`/`clippy`). Every project commits a formatter + linter config and a `format`/`lint`
+  script. Stack-specific config lives in the project's `CLAUDE.md`.
+- **Humans:** turn on format-on-save AND lint-on-save in your editor (e.g. VS Code
+  `"editor.formatOnSave": true` + `"editor.codeActionsOnSave": { "source.fixAll.eslint": true }`)
+  so every save lands clean.
+- **Agents:** run the formatter and the linter (with auto-fix) on every file you touch,
+  before the edit counts as done — same gate as "Verify after every edit" above. Never hand
+  back unformatted or lint-failing code.
+- The test/green gate fails on any format or lint drift — unformatted code does not ship.
