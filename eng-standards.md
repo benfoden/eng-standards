@@ -37,7 +37,7 @@ one fix across all callers and retire the redundant instruction.
 ## Project profiles
 
 Web applications should test one critical journey through the shipped build. Start with the
-[TypeScript pilot](docs/feature-map.md) for a smaller command-line example. Services exercise
+[TypeScript pilot](https://github.com/benfoden/eng-standards/blob/main/docs/feature-map.md) for a smaller command-line example. Services exercise
 isolated dependencies. Extensions minimize permissions and treat page input as untrusted.
 CLIs document exit codes and work without a terminal. Libraries protect the public contract
 and avoid application-only dependencies. One-off scripts can omit app scaffolding, not

@@ -28,6 +28,11 @@ T3 Code with Goose is the default workflow, not a prerequisite. [Inventory](docs
 lists the optional tools and exclusions. [PLAN.md](PLAN.md) describes rollout goals,
 not permission to act. No private profile, updater or scheduled jobs ship in this repo.
 
+To ask an agent for help:
+
+> Read SETUP.md. Check this machine for an existing setup and propose what to reuse or import
+> locally. Show me a redacted plan before making any changes.
+
 ## Use in another project
 
 Link from the project's own instructions, keeping local paths and account settings out:
