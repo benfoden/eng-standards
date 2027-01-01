@@ -14,7 +14,9 @@ VERIFY = runpy.run_path(str(ROOT / 'bin/verify'))
 class Policy(unittest.TestCase):
     def test_graph_and_fallback(self):
         predict = VERIFY['predict']
-        self.assertEqual(predict(['pilot/shared.ts'])[0], ['pilot'])
+        self.assertEqual(predict(['hooks/pre-push'])[0], ['suite'])
+        for path in ['pilot/shared.ts', 'pilot/app.ts', 'pilot/test.ts', 'pilot/verify.py']:
+            self.assertEqual(predict([path])[0], ['pilot', 'suite'])
         for paths in [[], ['pilot/shared.ts', 'deleted.ts'], ['package-lock.json'], ['bin/verify']]:
             self.assertEqual(predict(paths)[0], ['pilot', 'suite'])
         self.assertIsNone(VERIFY['decision']('nonexistent-fixture-branch')['base'])
@@ -33,7 +35,8 @@ class Policy(unittest.TestCase):
             root = Path(tmp) / 'pilot'
             shutil.copytree(ROOT / 'pilot', root)
             shared = root / 'shared.ts'
-            shared.write_text(shared.read_text().replace('Math.round', 'Math.floor'))
+            shared.write_text('export function netCents(price: number, discount: number) {\n'
+                              '  return Math.floor(price * (100 - discount) / 100);\n}\n')
             bad = subprocess.run([sys.executable, root / 'verify.py'], cwd=root,
                                  text=True, capture_output=True, timeout=20)
             self.assertNotEqual(bad.returncode, 0)

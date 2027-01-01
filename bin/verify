@@ -19,7 +19,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 LIMITS = {'suite': 60, 'pilot': 30}
 TOTAL = 80
 GRAPH = {'pilot/shared.ts': ['pilot/app.ts'], 'pilot/app.ts': ['pilot/test.ts'],
-         'pilot/test.ts': ['pilot'], 'pilot/verify.py': ['pilot'], 'pilot': [], 'suite': []}
+         'pilot/test.ts': ['pilot'], 'pilot/verify.py': ['pilot'],
+         # The Python suite also compiles a mutated copy of this entire pilot.
+         'pilot': ['suite'], 'suite': [],
+         'bin/minder-check': ['suite'], 'bin/minder-maintain': ['suite'],
+         'hooks/chain': ['suite'], 'hooks/forward': ['suite'],
+         'hooks/pre-push': ['suite'], 'hooks/commit-msg': ['suite']}
 REQUIRED = {'check': 8, 'eng': 8, 'hooks': 1, 'maintenance': 6, 'ci': 5}
 
 
@@ -33,7 +38,7 @@ def predict(paths):
         if item not in seen:
             seen.add(item)
             pending.extend(GRAPH[item])
-    return sorted(seen & LIMITS.keys()), 'pilot-only inputs; suite independent'
+    return sorted(seen & LIMITS.keys()), 'transitive dependencies including test fixtures'
 
 
 def git(*args):

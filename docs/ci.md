@@ -26,7 +26,9 @@ there is no cache transfer. Compare equivalent clean runs, not different machine
 Use `python3 pilot/verify.py --baseline` for a fresh compile, equivalent edit
 and no-op on the same incremental build. No speedup claim.
 
-Prediction only: the receipt graph follows shared -> app -> test -> pilot.
+Prediction only: the receipt graph follows shared -> app -> test -> pilot -> suite.
+The suite compiles a mutated pilot, so any pilot change requires both checks.
+Hook and local check tool changes predict the suite alone.
 Deleted and renamed paths are included (renames as delete/add). Missing history,
 unknown inputs, dependencies or broad changes select everything. The full results
 and any prediction misses are always emitted. Do not authorize skipping until
