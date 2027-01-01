@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Full local/CI gate. Prediction is observational, never a skip permission."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# CI executes this file from the protected base, not the candidate, on PRs.
+LIMITS = {'suite': 60, 'pilot': 30}
+TOTAL = 80
+GRAPH = {'pilot/shared.ts': ['pilot/app.ts'], 'pilot/app.ts': ['pilot/test.ts'],
+         'pilot/test.ts': ['pilot'], 'pilot/verify.py': ['pilot'], 'pilot': [], 'suite': []}
+REQUIRED = ['check', 'eng', 'hooks', 'maintenance', 'ci']
+
+
+def predict(paths):
+    if not paths or any(path not in GRAPH or path in LIMITS for path in paths):
+        return sorted(LIMITS), 'missing history, broad or unknown inputs'
+    seen = set()
+    pending = list(paths)
+    while pending:
+        item = pending.pop()
+        if item not in seen:
+            seen.add(item)
+            pending.extend(GRAPH[item])
+    return sorted(seen & LIMITS.keys()), 'pilot-only inputs; suite independent'
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], timeout=3, stderr=subprocess.DEVNULL,
+                                   env={'PATH': os.environ['PATH'], 'GIT_NO_LAZY_FETCH': '1',
+                                        'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'})
+
+
+def decision(base):
+    head = git('rev-parse', '--verify', 'HEAD').decode().strip()
+    ancestor = None
+    paths = []
+    if base:
+        try:
+            ref = git('rev-parse', '--verify', '--end-of-options', base + '^{commit}').strip()
+            ancestor = git('merge-base', head, ref).decode().strip()
+            # Both ends of a rename are inputs. Include working changes for local runs.
+            raw = git('diff', '--no-renames', '--name-only', '-z', ancestor, '--')
+            raw += git('ls-files', '--others', '--exclude-standard', '-z')
+            paths = list(filter(None, os.fsdecode(raw).split('\0')))
+        except (subprocess.SubprocessError, OSError):
+            paths = []
+    selected, reason = predict(paths)
+    dirty = bool(git('status', '--porcelain', '--untracked-files=normal'))
+    return dict(base=ancestor, head=head, dirty=dirty, predicted=selected, reason=reason,
+                required=sorted(LIMITS))
+
+
+def check(name, argv, budget, deadline, home, cancelled):
+    home.mkdir(mode=0o700)
+    env = {'HOME': str(home), 'TMPDIR': str(home), 'PATH': os.environ['PATH'],
+           'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+           'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONUTF8': '1'}
+    start = time.monotonic()
+    stop = min(deadline, start + budget)
+    with tempfile.TemporaryFile(dir=home) as log:
+        proc = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        status = 'timeout'
+        try:
+            while not cancelled() and time.monotonic() < stop:
+                try:
+                    code = proc.wait(timeout=min(0.2, max(0, stop - time.monotonic())))
+                    if time.monotonic() <= stop:
+                        status = 'fail' if code else 'pass'
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+        log.seek(0)
+        output = log.read().decode(errors='replace')
+        if name == 'suite' and 'Ran 0 tests' in output:
+            status = 'fail'
+        print(f'[{name}] {status}\n{output}', file=sys.stderr, flush=True)
+    return {'status': status, 'seconds': round(time.monotonic() - start, 4)}
+
+
+def summary(rows):
+    result = {}
+    for field in ['elapsed_s', 'first_failure_s', 'green_s', 'runner_minutes']:
+        samples = sorted(row[field] for row in rows if row.get(field) is not None)
+        if samples:
+            result[field] = {'n': len(samples), 'median': statistics.median(samples),
+                             'p95': samples[math.ceil(len(samples) * .95) - 1]}
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--base')
+    parser.add_argument('--summary', type=Path, help='Aggregate JSONL from previous runs')
+    args = parser.parse_args()
+    if args.summary:
+        rows = [json.loads(line) for line in args.summary.read_text().splitlines()]
+        stats = summary(rows)
+        if len(rows) >= 20 and all(summary(window)['elapsed_s']['p95'] > TOTAL * .75
+                                   for window in [rows[-20:-10], rows[-10:]]):
+            print('Warning: sustained p95 above 75% of whole-run budget', file=sys.stderr)
+        print(json.dumps(stats))
+        return 0
+    start = time.monotonic()
+    for tool in ['git', 'node', 'tsc']:
+        if not shutil.which(tool):
+            sys.exit(f'Missing required tool: {tool}')
+    for name in REQUIRED:
+        if not Path(f'tests/test_{name}.py').is_file():
+            sys.exit('Missing required tests: ' + name)
+    report = decision(args.base)
+    commands = {'suite': [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v'],
+                'pilot': [sys.executable, '-B', 'pilot/verify.py']}
+    results = {}
+    first = None
+    interrupted = False
+    def interrupt(*_):
+        nonlocal interrupted
+        interrupted = True
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, interrupt)
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {pool.submit(check, name, cmd, LIMITS[name], start + TOTAL, Path(tmp) / name,
+                            lambda: interrupted): name for name, cmd in commands.items()}
+        for future in as_completed(jobs):
+            results[jobs[future]] = result = future.result()
+            if first is None and result['status'] != 'pass':
+                first = round(time.monotonic() - start, 4)
+    unchanged = git('rev-parse', 'HEAD').decode().strip() == report['head']
+    elapsed = round(time.monotonic() - start, 4)
+    passed = (not interrupted and results.keys() == LIMITS.keys() and first is None
+              and elapsed <= TOTAL and unchanged)
+    report.update(results=results, elapsed_s=elapsed, first_failure_s=first,
+                  green_s=elapsed if passed else None, runner_minutes=elapsed / 60,
+                  misses=[n for n, r in results.items() if r['status'] != 'pass'
+                          and n not in report['predicted']], passed=passed)
+    print(json.dumps(report))
+    return int(not passed)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

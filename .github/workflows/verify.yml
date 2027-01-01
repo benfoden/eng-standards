@@ -1,0 +1,56 @@
+name: Verify
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  full:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned pilot compiler
+        run: |
+          npm install --prefix "$RUNNER_TEMP/compiler" --ignore-scripts --no-fund --no-audit typescript@6.0.3
+          echo "$RUNNER_TEMP/compiler/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Full gate and shadow decision
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$BASE" ]] && git cat-file -e "$BASE:bin/verify"; then
+            git show "$BASE:bin/verify" > "$RUNNER_TEMP/gate.py"
+            python3 -I -B "$RUNNER_TEMP/gate.py" --base "$BASE"
+          else
+            if [[ -n "$BASE" ]]; then
+              echo '::warning::No trusted base verifier yet. Bootstrap requires manual policy review.'
+            fi
+            python3 -I -B bin/verify
+          fi
+  decision:
+    if: always()
+    needs: full
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Require both platforms
+        run: test '${{ needs.full.result }}' = success
