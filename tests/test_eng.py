@@ -140,6 +140,34 @@ class Install(unittest.TestCase):
         self.assertIsNone(missing['sourceIndex'])
         self.assertEqual(self.profile.read_bytes(), before)
 
+    def test_restore_rejects_changed_legacy_executable(self):
+        legacy = self.base / 'legacy'
+        shutil.copytree(self.repo / 'hooks', legacy / 'hooks')
+        hook = self.home / '.config/git/hooks/pre-push'
+        hook.parent.mkdir(parents=True)
+        old = legacy / 'hooks/pre-push'
+        hook.symlink_to(old)
+        self.apply('--hooks', '--migrate-from', legacy)
+        active = hook.readlink()
+        tokens = {cmd: self.call(cmd)['digest'] for cmd in ('rollback', 'uninstall')}
+        original = old.read_bytes()
+        mode = old.stat().st_mode
+        old.unlink()
+        old.symlink_to(self.repo / 'hooks/commit-msg')
+        for replacement in ('symlink', 'modified'):
+            if replacement == 'modified':
+                old.unlink()
+                old.write_bytes(original + b'\nexit 1\n')
+                old.chmod(mode)
+            for cmd, token in tokens.items():
+                self.call(cmd, '--confirm', token, fail=True)
+                self.assertTrue(self.call(cmd, fail=True)['conflict'])
+                self.assertEqual(hook.readlink(), active)
+                self.assertTrue((hook.parent / 'chain').is_symlink())
+        old.write_bytes(original)
+        self.apply(cmd='rollback')
+        self.assertEqual(hook.readlink(), old)
+
     def test_hooks_not_upgraded_implicitly(self):
         self.apply('--hooks', '--skills')
         (self.repo / 'hooks/pre-push').write_text('new')

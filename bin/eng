@@ -183,6 +183,30 @@ def frame_links(frame):
             for name in frame['names']}
 
 
+def legacy_record(path, link):
+    """Bind a restorable link to its direct target and the original payload."""
+    raw = path.parent / link
+    root = Path(os.path.abspath(raw))
+    require(raw.resolve(strict=True) == root and root.resolve(strict=True) == root)
+    entries = {}
+
+    def visit(item):
+        require(not item.is_symlink())
+        mode = item.stat().st_mode
+        key = str(item.relative_to(root))
+        if item.is_dir():
+            entries[key] = [mode, None]
+            for child in item.iterdir():
+                visit(child)
+        else:
+            require(item.is_file())
+            with item.open('rb') as stream:
+                entries[key] = [mode, hashlib.file_digest(stream, 'sha256').hexdigest()]
+
+    visit(root)
+    return {'link': link, 'path': str(root), 'fingerprint': digest(entries)}
+
+
 def prepare(args):
     for directory in (STATE, CONFIG):
         safe(directory)
@@ -268,11 +292,19 @@ def prepare(args):
                 actions[name] = 'conflict'
                 continue
         if name not in old:
-            original[name] = actual
-        wanted = new[name] if name in new else original.pop(name)
-        if restoring and wanted and not (path.parent / wanted).exists():
-            actions[name] = 'conflict'
-            continue
+            original[name] = legacy_record(path, actual) if actual else None
+        if name in new:
+            wanted = new[name]
+        else:
+            prior = original.pop(name)
+            wanted = None
+            if prior is not None:
+                try:
+                    wanted = prior['link']
+                    require(legacy_record(path, wanted) == prior)
+                except (OSError, ValueError, RuntimeError):
+                    actions[name] = 'conflict'
+                    continue
         if wanted == actual:
             actions[name] = 'reuse'
         else:

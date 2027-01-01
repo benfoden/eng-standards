@@ -25,7 +25,7 @@ GRAPH = {'pilot/shared.ts': ['pilot/app.ts'], 'pilot/app.ts': ['pilot/test.ts'],
          'bin/minder-check': ['suite'], 'bin/minder-maintain': ['suite'],
          'hooks/chain': ['suite'], 'hooks/forward': ['suite'],
          'hooks/pre-push': ['suite'], 'hooks/commit-msg': ['suite']}
-REQUIRED = {'check': 8, 'eng': 8, 'hooks': 1, 'maintenance': 6, 'ci': 5}
+REQUIRED = {'check': 8, 'eng': 9, 'hooks': 1, 'maintenance': 6, 'ci': 5}
 
 
 def predict(paths):

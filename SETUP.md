@@ -85,9 +85,11 @@ new digests each time. Read-only releases are keyed by content, not branch name.
 `bin/eng rollback` previews one step back; `bin/eng uninstall` previews restoration of
 all original links and removal of newly owned links. Repeat the chosen command with
 `--confirm "$DIGEST"` from that preview. Conflicts stop the whole operation. Private
-profiles, release copies and directories remain for the owner. Backups are original
-symlink targets in `~/.local/state/eng-standards/ownership.json`, not copies of old
-checkouts. No ordinary file is replaced.
+profiles, release copies and directories remain for the owner. The private ledger at
+`~/.local/state/eng-standards/ownership.json` records original link targets and
+fingerprints, not copies of old checkouts. Keep those targets unchanged: restoration
+rejects missing files, redirected links, or changed contents or modes. No ordinary
+file is replaced.
 
 Avoid concurrent edits. A directory lock serializes writers. Ordinary link errors
 reverse completed switches. A crash can leave `pending.json` in the state directory;
