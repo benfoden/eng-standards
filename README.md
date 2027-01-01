@@ -1,36 +1,39 @@
 # eng-standards
 
-[Engineering standards](./eng-standards.md) covers Git hygiene, type discipline, boundary
-validation and verification. It currently uses web development as the default, with notes for
-other project types.
+[Engineering standards](eng-standards.md) and optional tools for proving changes locally
+and in CI. Projects own their commands and exceptions. No agent, provider, account or
+machine installation is required for project checks.
 
-[Portable engineering setup](./PLAN.md) is the working plan for turning these standards into a
-reusable bundle of tools, skills and checks. The plan is not required reading for agents.
+## Verify a clean clone
+
+With Git 2.37+, Python 3.11+ (SQLite 3.38+), Node 22+ and TypeScript 6.0.3 on PATH:
+
+```sh
+bin/verify
+```
+
+The [feature map](docs/feature-map.md) points to fixtures and expected results.
+[CI](docs/ci.md) always runs the full gate. [Minder checks](docs/check.md) can
+measure a command or rehearse a landing decision; they never authorize a merge.
 
 ## Set up a machine
 
-This repository is public. Keep personal rules, local settings and credentials outside the
-checkout. The default is **T3 Code with Goose**, but the standards and project checks work
-without either. To get help from an agent, start with [Agent-assisted setup](./SETUP.md):
+```sh
+bin/eng doctor
+bin/eng plan --standards --skills --tools --profile
+```
 
-> Read SETUP.md. Check this machine for an existing setup and propose what to reuse or import
-> locally. Show me a redacted plan before making any changes.
+Both commands are read-only. Review [setup and recovery](SETUP.md) before applying.
+T3 Code with Goose is the default workflow, not a prerequisite. [Inventory](docs/inventory.md)
+lists the optional tools and exclusions. [PLAN.md](PLAN.md) describes rollout goals,
+not permission to act. No private profile, updater or scheduled jobs ship in this repo.
 
-## Why this exists
+## Use in another project
 
-Project playbooks kept repeating the same rules alongside stack-specific guidance. Fix a rule
-in one repo and the other copies drift. Keep shared practices here and project-specific
-commands, constraints and exceptions in the project.
-
-## Use
-
-Link to the standards from a project's `AGENTS.md` or `CLAUDE.md` without assuming a
-particular checkout location:
+Link from the project's own instructions, keeping local paths and account settings out:
 
 ```md
 [Engineering standards](https://github.com/benfoden/eng-standards/blob/main/eng-standards.md)
 ```
 
 A link is a reference, not enforcement. Keep required checks in the project's CI.
-
-First consumer: [web-starter](https://github.com/benfoden/web-starter).
