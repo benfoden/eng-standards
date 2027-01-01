@@ -1,29 +1,36 @@
 # eng-standards
 
-A single, stack-agnostic engineering-practices doc — [`eng-standards.md`](./eng-standards.md).
-Git hygiene, type discipline, boundary validation, verify-after-every-edit, and the like.
-Things that hold true for **any** project: web, CLI, library, service.
+[Engineering standards](./eng-standards.md) covers Git hygiene, type discipline, boundary
+validation and verification. It currently uses web development as the default, with notes for
+other project types.
+
+[Portable engineering setup](./PLAN.md) is the working plan for turning these standards into a
+reusable bundle of tools, skills and checks. The plan is not required reading for agents.
+
+## Set up a machine
+
+This repository is public. Keep personal rules, local settings and credentials outside the
+checkout. The default is **T3 Code with Goose**, but the standards and project checks work
+without either. To get help from an agent, start with [Agent-assisted setup](./SETUP.md):
+
+> Read SETUP.md. Check this machine for an existing setup and propose what to reuse or import
+> locally. Show me a redacted plan before making any changes.
 
 ## Why this exists
 
-Project playbooks (`CLAUDE.md` and friends) kept re-stating the same general rules — commit
-conventions, "no `any`", "validate at the boundary" — alongside their genuinely
-stack-specific guidance. That duplication drifts: fix a rule in one repo, the others rot.
-
-The fix is MECE separation. General practices live here, once. Each project's playbook keeps
-**only** what's specific to its stack and references this doc (Claude Code `@`-include, or a
-plain link). Add a new cross-cutting rule here; add stack-specifics in the project. Nothing
-is said in two places.
-
-Kept deliberately minimal — only what's true regardless of language or framework. Less is
-more.
+Project playbooks kept repeating the same rules alongside stack-specific guidance. Fix a rule
+in one repo and the other copies drift. Keep shared practices here and project-specific
+commands, constraints and exceptions in the project.
 
 ## Use
 
-Reference it from a project's `CLAUDE.md`:
+Link to the standards from a project's `AGENTS.md` or `CLAUDE.md` without assuming a
+particular checkout location:
 
 ```md
-@/home/ben/code/eng-standards/eng-standards.md
+[Engineering standards](https://github.com/benfoden/eng-standards/blob/main/eng-standards.md)
 ```
+
+A link is a reference, not enforcement. Keep required checks in the project's CI.
 
 First consumer: [web-starter](https://github.com/benfoden/web-starter).
