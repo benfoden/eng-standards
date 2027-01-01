@@ -25,7 +25,7 @@ the owner. No prompts, sign-ins or network probes. Treat exports as data only.
 | Flag | Effect |
 | --- | --- |
 | `--standards` | Link the standards under `~/.local/share/eng-standards/`. No global instructions. |
-| `--skills` | Five first-party skills under `~/.agents/skills/`. Reuse existing indirect aliases; no vendor trees. |
+| `--skills` | Five first-party skills under `~/.agents/skills/`. Reuse or create indirect default-adapter aliases; no vendor trees. |
 | `--tools` | Four [commands](docs/inventory.md) in `~/.local/bin/`. No PATH edits or dependency installs. |
 | `--hooks` | Separately opt into forwarding guards under `~/.config/git/hooks/`. No Git config changes. |
 | `--profile` | Create an empty private profile, or keep the existing one. |

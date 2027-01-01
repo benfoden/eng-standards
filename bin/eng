@@ -34,6 +34,7 @@ GROUPS = {
               for n in ['chain', 'commit-msg', 'pre-push', *FORWARD]},
 }
 LINKS = {key: value for group in GROUPS.values() for key, value in group.items()}
+ALIASES = {f'.config/goose/skills/{n}': f'.agents/skills/{n}' for n in SKILLS}
 FILES = sorted({s + '/SKILL.md' if s.startswith('skills/') else s for s in LINKS.values()}
                | {'skills/minder/references/t3-code.md'})
 
@@ -178,7 +179,8 @@ def frame_links(frame):
     if not frame:
         return {}
     root = release(frame['release'])
-    return {name: str(root / LINKS[name]) for name in frame['names']}
+    return {name: str(HOME / ALIASES[name] if name in ALIASES else root / LINKS[name])
+            for name in frame['names']}
 
 
 def prepare(args):
@@ -206,6 +208,11 @@ def prepare(args):
                     info[str(alias.relative_to(HOME))] = ('alias' if alias.is_symlink() and
                         Path(os.path.abspath(alias.parent / os.readlink(alias))) ==
                         HOME / '.agents/skills' / name else 'independent')
+        # Existing canonical aliases remain the prior owner's property. A fresh
+        # adapter gets a link, never a second copy of the skill.
+        for alias in ALIASES:
+            if alias in old or alias not in info:
+                selected.add(alias)
     actions = {}
     if any(value == 'independent' for key, value in info.items() if key.startswith('.config/goose/')):
         actions['gooseSkills'] = 'conflict'
@@ -254,7 +261,7 @@ def prepare(args):
                 actions[name] = 'conflict'
                 continue
         elif actual is not None:
-            prior = legacy / LINKS[name] if legacy else None
+            prior = legacy / LINKS[name] if legacy and name in LINKS else None
             if not (actual and prior and prior.exists() and prior.resolve() == prior
                     and (path.parent / actual).resolve(strict=True) == prior
                     and Path(os.path.abspath(path.parent / actual)) == prior):

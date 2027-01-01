@@ -145,3 +145,34 @@ class Install(unittest.TestCase):
         (self.repo / 'hooks/pre-push').write_text('new')
         self.call('plan', '--skills', fail=True)
         self.assertNotEqual((self.home / '.config/git/hooks/pre-push').read_text(), 'new')
+
+    def test_full_legacy_migration_keeps_aliases_and_settings(self):
+        legacy = self.base / 'legacy'
+        shutil.copytree(self.repo, legacy)
+        self.skill.parent.mkdir(parents=True)
+        self.skill.symlink_to(legacy / 'skills/minder')
+        alias = self.home / '.config/goose/skills/minder'
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(self.skill)
+        hook = self.home / '.config/git/hooks/pre-commit'
+        hook.parent.mkdir(parents=True)
+        hook.symlink_to(legacy / 'hooks/forward')
+        tool = self.home / '.local/bin/minder-check'
+        tool.parent.mkdir(parents=True)
+        tool.symlink_to(legacy / 'bin/minder-check')
+        config = self.home / '.gitconfig'
+        config.write_text('[core]\n hooksPath = ~/.config/git/hooks\n')
+        before = config.read_bytes()
+        flags = ['--skills', '--tools', '--hooks', '--migrate-from', legacy]
+        plan = self.apply(*flags)
+        self.assertEqual(plan['inventory']['globalHooks'], 'bundle-location')
+        self.assertEqual(alias.resolve(), self.skill.resolve())
+        self.assertNotEqual(alias.resolve(), legacy / 'skills/minder')
+        self.assertEqual(len({p.resolve() for p in alias.parent.glob('*/SKILL.md')}), 5)
+        self.assertEqual(set(self.apply(*flags)['actions'].values()), {'reuse', 'skip'})
+        self.apply(cmd='rollback')
+        self.assertEqual(alias.resolve(), legacy / 'skills/minder')
+        self.assertEqual(hook.resolve(), legacy / 'hooks/forward')
+        self.assertEqual(tool.resolve(), legacy / 'bin/minder-check')
+        self.assertEqual(config.read_bytes(), before)
+        self.assertFalse((alias.parent / 'correct').is_symlink())
