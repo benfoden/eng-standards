@@ -42,3 +42,8 @@ class Policy(unittest.TestCase):
     def test_tail(self):
         stats = VERIFY['summary']([{'elapsed_s': n} for n in range(1, 21)])
         self.assertEqual(stats['elapsed_s'], {'n': 20, 'median': 10.5, 'p95': 19})
+
+    def test_empty_success_is_not_evidence(self):
+        for name, output in [('suite', 'Ran 0 tests\nOK'), ('suite', ''), ('pilot', '{}'),
+                             ('pilot', '{"cold_s":false}')]:
+            self.assertFalse(VERIFY['evidence'](name, output))
