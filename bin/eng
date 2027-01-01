@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Preview and activate portable, content-addressed engineering releases."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+HOME = Path.home().resolve(strict=True)
+STATE = HOME / '.local/state/eng-standards'
+CONFIG = HOME / '.config/eng-standards'
+PROFILE = CONFIG / 'profile.json'
+LEDGER = STATE / 'ownership.json'
+JOURNAL = STATE / 'pending.json'
+SKILLS = 'minder correct no-prose verify-repo slow-complaint'.split()
+TOOLS = 'check maintain surface pages'.split()
+FORWARD = '''applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit
+prepare-commit-msg post-commit pre-rebase post-checkout post-merge pre-receive update
+post-receive post-update pre-auto-gc post-rewrite sendemail-validate reference-transaction
+post-index-change'''.split()
+GROUPS = {
+    'standards': {'.local/share/eng-standards/eng-standards.md': 'eng-standards.md'},
+    'skills': {f'.agents/skills/{n}': f'skills/{n}' for n in SKILLS},
+    'tools': {f'.local/bin/minder-{n}': f'bin/minder-{n}' for n in TOOLS},
+    'hooks': {f'.config/git/hooks/{n}': 'hooks/' + ('forward' if n in FORWARD else n)
+              for n in ['chain', 'commit-msg', 'pre-push', *FORWARD]},
+}
+LINKS = {key: value for group in GROUPS.values() for key, value in group.items()}
+ALIASES = {f'.config/goose/skills/{n}': f'.agents/skills/{n}' for n in SKILLS}
+FILES = sorted({s + '/SKILL.md' if s.startswith('skills/') else s for s in LINKS.values()}
+               | {'skills/minder/references/t3-code.md'})
+
+
+def require(ok):
+    if not ok:
+        raise ValueError('unsafe input')
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+
+
+def digest(value):
+    return hashlib.sha256(encode(value)).hexdigest()
+
+
+def unique(pairs):
+    require(len(dict(pairs)) == len(pairs))
+    return dict(pairs)
+
+
+def read(path):
+    private(path)
+    require(path.is_file() and path.stat().st_size <= 1048576)
+    return json.loads(path.read_bytes(), object_pairs_hook=unique)
+
+
+def private(path):
+    st = path.lstat()
+    require(not path.is_symlink() and st.st_uid == os.getuid() and not st.st_mode & 0o077)
+
+
+def safe(directory):
+    require(directory.is_relative_to(HOME) and not directory.is_relative_to(ROOT))
+    require(not any((p / ".git").exists() for p in HOME.parents))
+    for parent in (directory, *directory.parents):
+        require(not parent.is_symlink() and not os.path.lexists(parent / '.git'))
+        if parent.exists():
+            require(parent.is_dir() and parent.stat().st_uid == os.getuid()
+                    and not parent.stat().st_mode & 0o002)
+        if parent == HOME:
+            break
+
+
+def target(path):
+    if path.is_symlink():
+        return os.readlink(path)
+    return False if path.exists() else None
+
+
+def bundle(root):
+    data = {}
+    for name in FILES:
+        path = root / name
+        require(path.resolve(strict=True) == path and path.is_file())
+        data[name] = path.read_bytes()
+    return data
+
+
+def identity(data):
+    return digest({name: hashlib.sha256(value).hexdigest() for name, value in data.items()})
+
+
+def release(key):
+    require(re.fullmatch('[a-f0-9]{64}', key))
+    return STATE / key
+
+
+def verify(key):
+    root = release(key)
+    require(identity(bundle(root)) == key)
+    expected = {root / name for name in FILES}
+    for path in [root, *root.rglob('*')]:
+        require(not path.is_symlink() and not path.stat().st_mode & 0o222)
+        if not path.is_dir():
+            require(path in expected and path.is_file())
+            if path.parent.name in ('bin', 'hooks'):
+                require(os.access(path, os.X_OK))
+
+
+def publish(key, data):
+    root = release(key)
+    if not root.exists():
+        with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+            stage = Path(tmp) / 'release'
+            for name, content in data.items():
+                path = stage / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                path.chmod(0o500 if name.startswith(('bin/', 'hooks/')) else 0o400)
+            for current, _, _ in os.walk(stage, topdown=False):
+                if Path(current) != stage:
+                    os.chmod(current, 0o500)
+            stage.rename(root)
+            root.chmod(0o500)
+    verify(key)
+
+
+def preferences(source):
+    if not source:
+        return {}
+    require(source.absolute() == source.resolve(strict=True))
+    require(not any((p / '.git').exists() or p == ROOT for p in source.parents))
+    obj = read(source)
+    require(isinstance(obj, dict) and obj.keys() <= {'roles', 'limits', 'rules'})
+    for group, allowed in [('roles', {'implementer', 'reviewer'}),
+                           ('limits', {'workers', 'memoryMiB', 'diskMiB'})]:
+        fields = obj.get(group, {})
+        require(isinstance(fields, dict) and fields.keys() <= allowed)
+        for value in fields.values():
+            if group == 'roles':
+                require(isinstance(value, str) and re.fullmatch(r'[\w.:-]{1,100}', value))
+            else:
+                require(type(value) is int and 0 < value <= 2**31)
+    require(isinstance(obj.get('rules', ''), str) and len(obj.get('rules', '')) <= 10000)
+    return obj
+
+
+def inventory():
+    locations = {'gooseSettings': '.config/goose/config.yaml', 'gitSettings': '.gitconfig',
+                 't3': '.t3', 'personalRules': '.agents/AGENTS.md',
+                 'userUnits': '.config/systemd/user', 'launchAgents': 'Library/LaunchAgents',
+                 'updater': '.local/bin/minder-update'}
+    found = {}
+    for key, name in locations.items():
+        path = HOME / name
+        found[key] = 'link' if path.is_symlink() else 'existing' if path.exists() else 'absent'
+    for prefix, suffix in [('.config/systemd/user', '*'), ('Library/LaunchAgents', '*.plist')]:
+        found[prefix] = len(list((HOME / prefix).glob('*minder' + suffix)))
+    for app in ('goose', 't3'):
+        found[app + 'OnPath'] = bool(shutil.which(app))
+    hook = subprocess.run(['git', 'config', '--global', '--no-includes', '--path', '--get',
+                           'core.hooksPath'], capture_output=True, timeout=5)
+    found['globalHooks'] = ('unset' if hook.returncode == 1 else 'unknown' if hook.returncode
+                            else 'bundle-location' if hook.stdout.rstrip(b'\n') ==
+                            os.fsencode(HOME / '.config/git/hooks') else 'other')
+    return {'os': platform.system(), 'adapter': 'T3 Code + Goose', 'sources': 'unverified', **found}
+
+
+def frame_links(frame):
+    if not frame:
+        return {}
+    root = release(frame['release'])
+    return {name: str(HOME / ALIASES[name] if name in ALIASES else root / LINKS[name])
+            for name in frame['names']}
+
+
+def legacy_record(path, link):
+    """Bind a restorable link to its direct target and the original payload."""
+    raw = path.parent / link
+    root = Path(os.path.abspath(raw))
+    require(raw.resolve(strict=True) == root and root.resolve(strict=True) == root)
+    entries = {}
+
+    def visit(item):
+        require(not item.is_symlink())
+        mode = item.stat().st_mode
+        key = str(item.relative_to(root))
+        if item.is_dir():
+            entries[key] = [mode, None]
+            for child in item.iterdir():
+                visit(child)
+        else:
+            require(item.is_file())
+            with item.open('rb') as stream:
+                entries[key] = [mode, hashlib.file_digest(stream, 'sha256').hexdigest()]
+
+    visit(root)
+    return {'link': link, 'path': str(root), 'fingerprint': digest(entries)}
+
+
+def prepare(args):
+    for directory in (STATE, CONFIG):
+        safe(directory)
+        if directory.exists():
+            private(directory)
+    require(not os.path.lexists(JOURNAL))
+    state = read(LEDGER) if os.path.lexists(LEDGER) else {'frames': [], 'original': {}}
+    frames, original = state['frames'], state['original'].copy()
+    active = frames[-1] if frames else None
+    old = frame_links(active)
+    require(set(old) == set(original))
+    if active:
+        verify(active['release'])
+    info = inventory()
+    selected = {name for group, links in GROUPS.items() if getattr(args, group) for name in links}
+    if args.command == 'doctor':
+        selected = set(LINKS)
+    if selected & GROUPS['skills'].keys():
+        for adapter in ('.config/goose', '.codex', '.claude'):
+            for name in SKILLS:
+                alias = HOME / adapter / 'skills' / name
+                if os.path.lexists(alias):
+                    info[str(alias.relative_to(HOME))] = ('alias' if alias.is_symlink() and
+                        Path(os.path.abspath(alias.parent / os.readlink(alias))) ==
+                        HOME / '.agents/skills' / name else 'independent')
+        # Existing canonical aliases remain the prior owner's property. A fresh
+        # adapter gets a link, never a second copy of the skill.
+        for alias in ALIASES:
+            if alias in old or alias not in info:
+                selected.add(alias)
+    actions = {}
+    if any(value == 'independent' for key, value in info.items() if key.startswith('.config/goose/')):
+        actions['gooseSkills'] = 'conflict'
+    profile = None
+    if os.path.lexists(PROFILE):
+        private(PROFILE)
+        require(PROFILE.is_file() and not args.import_profile)
+        actions['profile'] = 'reuse'
+    elif args.profile or args.import_profile:
+        profile = preferences(args.import_profile)
+        actions['profile'] = 'import' if args.import_profile else 'create'
+    else:
+        actions['profile'] = 'skip'
+    restoring = args.command in ('rollback', 'uninstall')
+    data = None
+    if restoring:
+        require(not selected and profile is None and not args.migrate_from and frames)
+        frames = frames[:-1] if args.command == 'rollback' else []
+        new = frame_links(frames[-1] if frames else None)
+        if frames:
+            verify(frames[-1]['release'])
+    else:
+        require(selected or args.profile or args.import_profile or args.command == 'doctor')
+        new = old.copy()
+        if selected:
+            data = bundle(ROOT)
+            key = identity(data)
+            if os.path.lexists(release(key)):
+                verify(key)
+            frame = {'release': key, 'names': sorted(selected | old.keys())}
+            new = frame_links(frame)
+            if active and key != active['release'] and not old.keys() <= selected:
+                actions['repeat-all-active-groups'] = 'conflict'
+            if frame != active:
+                frames = frames + [frame]
+    legacy = args.migrate_from.resolve(strict=True) if args.migrate_from else None
+    if legacy:
+        require(legacy.is_dir() and legacy != STATE and not legacy.is_relative_to(STATE))
+    changes = {}
+    for name in sorted(old.keys() | new.keys()):
+        path = HOME / name
+        safe(path.parent)
+        actual = target(path)
+        if name in old:
+            if actual != old[name]:
+                actions[name] = 'conflict'
+                continue
+        elif actual is not None:
+            prior = legacy / LINKS[name] if legacy and name in LINKS else None
+            if not (actual and prior and prior.exists() and prior.resolve() == prior
+                    and (path.parent / actual).resolve(strict=True) == prior
+                    and Path(os.path.abspath(path.parent / actual)) == prior):
+                actions[name] = 'conflict'
+                continue
+        if name not in old:
+            original[name] = legacy_record(path, actual) if actual else None
+        if name in new:
+            wanted = new[name]
+        else:
+            prior = original.pop(name)
+            wanted = None
+            if prior is not None:
+                try:
+                    wanted = prior['link']
+                    require(legacy_record(path, wanted) == prior)
+                except (OSError, ValueError, RuntimeError):
+                    actions[name] = 'conflict'
+                    continue
+        if wanted == actual:
+            actions[name] = 'reuse'
+        else:
+            actions[name] = ('restore' if restoring else 'upgrade' if name in old
+                             else 'import' if actual else 'create')
+            changes[name] = [actual, wanted]
+    next_state = {'frames': frames, 'original': original}
+    token = digest([str(HOME), actions, info, state, next_state, changes, profile,
+                    args.command if restoring else 'install'])
+    report = {'inventory': info, 'actions': actions, 'conflict': 'conflict' in actions.values(),
+              'digest': token, 'release': frames[-1]['release'] if frames else None}
+    return report, changes, next_state, data, profile
+
+
+def save(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        file.write(encode(value))
+    os.replace(file.name, path)
+
+
+def switch(name, before, after):
+    path = HOME / name
+    safe(path.parent)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    require(target(path) == before)
+    if after is None:
+        path.unlink()
+    elif before is None:
+        path.symlink_to(after)
+    else:
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            link = Path(tmp) / 'new'
+            link.symlink_to(after)
+            os.replace(link, path)
+
+
+def apply(changes, state, data, profile):
+    if not changes and profile is None:
+        return
+    if changes and data:
+        publish(state['frames'][-1]['release'], data)
+    save(JOURNAL, changes)
+    done = []
+    created = False
+    try:
+        if profile is not None:
+            CONFIG.mkdir(parents=True, exist_ok=True)
+            with PROFILE.open('xb') as file:
+                created = True
+                file.write(encode(profile))
+        for name, (before, after) in changes.items():
+            switch(name, before, after)
+            done.append(name)
+        if changes:
+            save(LEDGER, state)
+    except Exception:
+        for name in reversed(done):
+            switch(name, *reversed(changes[name]))
+        if created and PROFILE.read_bytes() == encode(profile):
+            PROFILE.unlink()
+        JOURNAL.unlink()
+        raise
+    JOURNAL.unlink()
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('command', choices=['resolve', 'doctor', 'plan', 'apply', 'rollback', 'uninstall'])
+    for group in [*GROUPS, 'profile']:
+        parser.add_argument('--' + group, action='store_true')
+    parser.add_argument('--migrate-from', type=Path)
+    parser.add_argument('--import-profile', type=Path)
+    parser.add_argument('--confirm')
+    parser.add_argument('--role', choices=['implementer', 'reviewer'])
+    parser.add_argument('--available', action='append', default=[])
+    args = parser.parse_args()
+    if args.command == 'resolve':
+        safe(CONFIG)
+        private(CONFIG)
+        require(args.role and not args.confirm)
+        binding = preferences(PROFILE).get('roles', {}).get(args.role)
+        matched = [i for i, item in enumerate(args.available) if item == binding]
+        index = matched[0] if len(matched) == 1 else None
+        print(json.dumps({'role': args.role, 'sourceIndex': index}))
+        return int(index is None)
+    require(not args.role and not args.available)
+    report, *work = prepare(args)
+    if args.command == 'apply' or args.confirm:
+        require(args.command in ('apply', 'rollback', 'uninstall') and not report['conflict']
+                and args.confirm == report['digest'])
+        STATE.mkdir(parents=True, exist_ok=True)
+        lock = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current, *work = prepare(args)
+            require(current == report)
+            apply(*work)
+        finally:
+            os.close(lock)
+        report['applied'] = True
+    print(json.dumps(report, indent=2))
+    return int(report['conflict'] and args.command != 'doctor')
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
+        sys.exit('Stopped: unsafe path, invalid profile/state, interrupted operation or stale approval. Inspect privately and re-plan.')

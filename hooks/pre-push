@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+# A project hook (including Git LFS) must receive the complete original input.
+umask 077
+refs=$(mktemp "${TMPDIR:-/tmp}/minder-push.XXXXXXXX")
+trap 'rm -f "$refs"' EXIT
+trap 'exit 1' HUP INT TERM
+cat >"$refs"
+if [ "${ALLOW_MAIN_PUSH:-}" != 1 ]; then
+  while read -r local_ref local_id remote_ref remote_id; do
+    case "$remote_ref" in
+      refs/heads/main|refs/heads/master)
+        printf 'Blocked push to %s. Use ALLOW_MAIN_PUSH=1 only for an authorized exception.\n' "$remote_ref" >&2
+        exit 1 ;;
+    esac
+  done <"$refs"
+fi
+"$(dirname "$0")/chain" pre-push "$@" <"$refs"

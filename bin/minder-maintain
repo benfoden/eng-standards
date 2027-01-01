@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Run explicitly configured local checks and summarize private history metadata."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from contextlib import closing
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+REPEAT = 10
+CHECK = Path(__file__).absolute().with_name("minder-check")
+MAX_JSON = 8 * 1024 * 1024
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("invalid configuration or report")
+
+
+def read_json(path):
+    stat = path.lstat()
+    require(not path.is_symlink() and path.is_file() and stat.st_uid == os.getuid()
+            and not stat.st_mode & 0o022 and stat.st_size <= MAX_JSON)
+    value = json.loads(path.read_bytes())
+    require(isinstance(value, dict))
+    return value
+
+
+def absolute(value):
+    return isinstance(value, str) and value.startswith("/") and "\0" not in value
+
+
+def configuration(path):
+    config = read_json(path)
+    require(config.keys() <= {"projects", "history"})
+    projects = config.get("projects", [])
+    history = config.get("history", {})
+    require(isinstance(projects, list) and isinstance(history, dict))
+    require(history.keys() <= {"t3", "goose"} and all(map(absolute, history.values())))
+    names = set()
+    for project in projects:
+        require(isinstance(project, dict) and project.keys() <= {"name", "path", "test"})
+        name = project.get("name")
+        require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name)
+                and name not in names and absolute(project.get("path")))
+        names.add(name)
+        if "test" in project:
+            args = project["test"]
+            require(isinstance(args, list) and args
+                    and all(isinstance(arg, str) and "\0" not in arg for arg in args)
+                    and args[0] and not args[0].startswith("-"))
+    return projects, history
+
+
+# These are the only user-table columns used by the aggregate queries.
+SOURCES = {
+    "t3": [
+        ("orchestration_v2_projection_runs", "requested_at", "status"),
+        ("orchestration_v2_command_receipts", "accepted_at", "status"),
+        ("agent_feedback", "created_at", "error_code"),
+        ("projection_turns", "started_at", "status"),
+        ("projection_threads", "created_at", None),
+    ],
+    "goose": [("sessions", "created_at", "message_count")],
+}
+
+
+def history_metrics(db, source, now):
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("PRAGMA query_only=ON")
+    metrics = {}
+    for table, stamp, field in SOURCES[source]:
+        if not db.execute("SELECT 1 FROM pragma_table_list WHERE schema='main' "
+                          "AND name=? AND type='table'", (table,)).fetchone():
+            continue
+        columns = {r[0] for r in db.execute(
+            "SELECT name FROM pragma_table_xinfo(?) WHERE hidden=0", (table,))}
+        if stamp not in columns:
+            continue
+        counters = {"total": "count(*)"}
+        if field == "status" and field in columns:
+            counters.update(
+                failed="count(*) FILTER (WHERE lower(status) IN ('failed','error','rejected'))",
+                interrupted="count(*) FILTER (WHERE lower(status) IN ('cancelled','canceled','interrupted','aborted'))",
+            )
+        elif field == "error_code" and field in columns:
+            counters["with_error"] = "count(*) FILTER (WHERE error_code IS NOT NULL)"
+        elif source == "goose":
+            if field in columns:
+                counters["long_sessions"] = "count(*) FILTER (WHERE CAST(message_count AS INTEGER) >= 50)"
+            if "total_tokens" in columns:
+                counters["high_token_sessions"] = "count(*) FILTER (WHERE CAST(total_tokens AS INTEGER) >= 50000)"
+
+        # Timestamps in older snapshots may be ISO strings, epoch seconds or milliseconds.
+        time_expr = f"""CASE WHEN typeof({stamp}) IN ('integer','real')
+                        THEN CASE WHEN {stamp} >= 100000000000 THEN {stamp}/1000 ELSE {stamp} END
+                        ELSE unixepoch({stamp}) END"""
+        query = f"""SELECT {", ".join(counters.values())} FROM main."{table}"
+                    WHERE ({time_expr}) BETWEEN ? AND ?"""
+        metrics[table] = {}
+        for days in (30, 180):
+            row = db.execute(query, (int((now - timedelta(days=days)).timestamp()),
+                                     int(now.timestamp()))).fetchone()
+            metrics[table][f"{days}d"] = dict(zip(counters, row))
+    require(metrics)
+    return metrics
+
+
+def history_report(source, path, now):
+    require(path.is_file())
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        metrics = history_metrics(db, source, now)
+    prompts = {
+        "failed": "Reproduce a failed operation with a synthetic error and check failure reporting.",
+        "interrupted": "Interrupt a task, resume it and check for duplicate side effects.",
+        "with_error": "Exercise a feedback error and verify that the user can retry.",
+        "high_token_sessions": "Check a large synthetic workload against a fixed context budget.",
+        "long_sessions": "Resume a long synthetic session and check that accepted constraints survive.",
+    }
+    candidates = [
+        {"table": table, "signal": key, "count_30d": windows["30d"][key], "check": prompt}
+        for table, windows in metrics.items() for key, prompt in prompts.items()
+        if windows["30d"].get(key, 0)
+    ]
+    return {"metrics": metrics, "eval_candidates": candidates,
+            "wal_present": Path(str(path) + "-wal").exists()}
+
+
+def check(args, output=None):
+    with tempfile.TemporaryFile() as stream:
+        result = subprocess.run([CHECK, *args], stdin=subprocess.DEVNULL,
+                                stdout=stream if output is None else subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        if output is None:
+            require(result.returncode == 0 and stream.tell() <= MAX_JSON)
+            stream.seek(0)
+            return json.load(stream)
+    require(result.returncode in (0, 1))
+    report = read_json(output)
+    require(result.returncode == int(bool(report["summary"]["failed"])))
+    return report
+
+
+def project_id(project):
+    return hashlib.sha256(json.dumps(project, sort_keys=True).encode()).hexdigest()
+
+
+def weekly(project, previous, state):
+    repo = project["path"]
+    audit = check(["audit", "--repo", repo, "--days", "30"])
+    record = {"id": project_id(project), "commits_30d": len(audit["commits"]),
+              "reverts_30d": len(audit["reverts"]), "friction_files": len(audit["friction"])}
+    if "test" not in project:
+        return record
+    with tempfile.TemporaryDirectory(dir=state) as temp:
+        output = Path(temp) / "result.json"
+        result = check(["run", "--repo", repo, "--repeat", str(REPEAT), "--output", output,
+                        "--", *project["test"]], output)
+    summary = result["summary"]
+    failed, passed, median = summary["failed"], summary["passed"], summary["median_s"]
+    require(type(failed) is int and type(passed) is int and min(failed, passed) >= 0
+            and failed + passed == REPEAT and math.isfinite(median) and median >= 0)
+    require(type(result["dirty"]) is bool and math.isfinite(result["timeout"]) and result["timeout"] > 0)
+    record.update(failed=failed, passed=passed, mixed_results=bool(failed and passed),
+                  median_s=median, dirty=bool(result["dirty"]), timeout_s=result["timeout"])
+    if not failed and not record["dirty"]:
+        for prior in previous:
+            if (prior.get("id") == record["id"] and prior.get("failed") == 0
+                    and not prior["dirty"] and prior["timeout_s"] == record["timeout_s"]
+                    and prior["passed"] == passed and prior["median_s"] > 0):
+                record["median_change_pct"] = round(100 * (median / prior["median_s"] - 1), 2)
+                break
+    return record
+
+
+def monthly(project, previous):
+    records = [row for row in previous if row.get("id") == project_id(project)]
+    tested = [row for row in records if "passed" in row]
+    comparisons = [row["median_change_pct"] for row in tested if "median_change_pct" in row]
+    return {
+        "weekly_reports": len(previous),
+        "incomplete": sum("error" in row for row in previous),
+        "matching_config": len(records),
+        "failed_runs": sum(row["failed"] for row in tested),
+        "mixed_weeks": sum(row["mixed_results"] for row in tested),
+        "latest_change_pct": comparisons[0] if comparisons else None,
+        # Each audit has a rolling 30-day window, so these counts cannot be summed.
+        "latest_commits_30d": records[0]["commits_30d"] if records else None,
+        "latest_reverts_30d": records[0]["reverts_30d"] if records else None,
+    }
+
+
+def generate(mode, state, projects, history):
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y%m%dT%H%M%S.%fZ")
+    report = {"schema": 1, "mode": mode, "created": now.isoformat(),
+              "projects": {}, "history": {}, "ok": True}
+    if mode != "history" and projects:
+        previous = {project["name"]: [] for project in projects}
+        cutoff = (now - timedelta(days=30)).strftime("%Y%m%dT%H%M%S.%fZ")
+        for path in sorted(state.glob("weekly-*.json"), reverse=True):
+            if not ("weekly-" + cutoff <= path.name <= "weekly-" + stamp + ".json"):
+                continue
+            old = read_json(path)
+            require(old["schema"] == 1 and old["mode"] == "weekly")
+            for name in previous:
+                if name in old["projects"]:
+                    previous[name].append(old["projects"][name])
+        for project in projects:
+            name = project["name"]
+            try:
+                if mode == "weekly":
+                    entry = weekly(project, previous[name], state)
+                else:
+                    entry = monthly(project, previous[name])
+            except (OSError, KeyError, TypeError, ValueError, OverflowError):
+                entry = {"error": "check unavailable or invalid result"}
+            report["projects"][name] = entry
+            if "error" in entry or entry.get("failed"):
+                report["ok"] = False
+    if mode != "weekly":
+        for source, path in history.items():
+            try:
+                entry = history_report(source, Path(path), now)
+            except (OSError, sqlite3.Error, ValueError):
+                entry = {"error": "database unavailable or schema unsupported"}
+                report["ok"] = False
+            report["history"][source] = entry
+
+    destination = state / f"{mode}-{stamp}.json"
+    data = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(dir=state, mode="w", delete=False) as temp:
+        temp.write(data)
+    os.replace(temp.name, destination)
+    print(destination)
+    return 0 if report["ok"] else 1
+
+
+def main():
+    home = Path.home()
+    config = Path(os.getenv("XDG_CONFIG_HOME") or home / ".config") / "minder"
+    state = Path(os.getenv("XDG_STATE_HOME") or home / ".local/state") / "minder/maintenance"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["weekly", "monthly", "history"])
+    parser.add_argument("--config", type=Path, default=config / "projects.json")
+    parser.add_argument("--state-dir", type=Path, default=state)
+    parser.add_argument("--wait", action="store_true", help="wait for another review to finish")
+    args = parser.parse_args()
+    os.umask(0o077)
+    state = args.state_dir
+    try:
+        state.mkdir(parents=True, mode=0o700, exist_ok=True)
+        require(not state.is_symlink() and state.stat().st_uid == os.getuid()
+                and not state.stat().st_mode & 0o077)
+        fd = os.open(state / "maintenance.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if args.wait else fcntl.LOCK_NB))
+            projects, history = configuration(args.config)
+            return generate(args.mode, state, projects, history)
+    except BlockingIOError:
+        print("Another maintenance run is active.", file=sys.stderr)
+        return 75
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        print("Check the configuration, weekly JSON files and private state directory.", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

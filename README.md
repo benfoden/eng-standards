@@ -1,29 +1,44 @@
 # eng-standards
 
-A single, stack-agnostic engineering-practices doc — [`eng-standards.md`](./eng-standards.md).
-Git hygiene, type discipline, boundary validation, verify-after-every-edit, and the like.
-Things that hold true for **any** project: web, CLI, library, service.
+[Engineering standards](eng-standards.md) and optional tools for proving changes locally
+and in CI. Projects own their commands and exceptions. No agent, provider, account or
+machine installation is required for project checks.
 
-## Why this exists
+## Verify a clean clone
 
-Project playbooks (`CLAUDE.md` and friends) kept re-stating the same general rules — commit
-conventions, "no `any`", "validate at the boundary" — alongside their genuinely
-stack-specific guidance. That duplication drifts: fix a rule in one repo, the others rot.
+With Git 2.37+, Python 3.11+ (SQLite 3.38+), Node 22+ and TypeScript 6.0.3 on PATH:
 
-The fix is MECE separation. General practices live here, once. Each project's playbook keeps
-**only** what's specific to its stack and references this doc (Claude Code `@`-include, or a
-plain link). Add a new cross-cutting rule here; add stack-specifics in the project. Nothing
-is said in two places.
-
-Kept deliberately minimal — only what's true regardless of language or framework. Less is
-more.
-
-## Use
-
-Reference it from a project's `CLAUDE.md`:
-
-```md
-@/home/ben/code/eng-standards/eng-standards.md
+```sh
+bin/verify
 ```
 
-First consumer: [web-starter](https://github.com/benfoden/web-starter).
+The [feature map](docs/feature-map.md) points to fixtures and expected results.
+[CI](docs/ci.md) always runs the full gate. [Minder checks](docs/check.md) can
+measure a command or rehearse a landing decision; they never authorize a merge.
+
+## Set up a machine
+
+```sh
+bin/eng doctor
+bin/eng plan --standards --skills --tools --profile
+```
+
+Both commands are read-only. Review [setup and recovery](SETUP.md) before applying.
+T3 Code with Goose is the default workflow, not a prerequisite. [Inventory](docs/inventory.md)
+lists the optional tools and exclusions. [PLAN.md](PLAN.md) describes rollout goals,
+not permission to act. No private profile, updater or scheduled jobs ship in this repo.
+
+To ask an agent for help:
+
+> Read SETUP.md. Check this machine for an existing setup and propose what to reuse or import
+> locally. Show me a redacted plan before making any changes.
+
+## Use in another project
+
+Link from the project's own instructions, keeping local paths and account settings out:
+
+```md
+[Engineering standards](https://github.com/benfoden/eng-standards/blob/main/eng-standards.md)
+```
+
+A link is a reference, not enforcement. Keep required checks in the project's CI.

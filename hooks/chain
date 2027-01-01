@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+name=$1
+shift
+common=${GIT_COMMON_DIR:-${GIT_DIR:-.git}}
+if [ ! -d "$common" ] || [ -f "$common/commondir" ]; then
+  # During git init HEAD may not exist yet, so discovery can legitimately fail.
+  if ! common=$(git rev-parse --git-common-dir 2>/dev/null); then
+    [ "$name" = reference-transaction ] && exit 0
+    exit 1
+  fi
+fi
+hook=$common/hooks/$name
+if [ -x "$hook" ] && ! [ "$hook" -ef "$(dirname "$0")/$name" ]; then
+  exec "$hook" "$@"
+fi

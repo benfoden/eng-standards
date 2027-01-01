@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+"$(dirname "$0")/chain" commit-msg "$@"
+if LC_ALL=C grep -q "$(printf '\342\200\224')" "$1"; then
+  echo 'Commit messages cannot contain U+2014.' >&2
+  exit 1
+else
+  [ "$?" = 1 ] || exit 1
+fi

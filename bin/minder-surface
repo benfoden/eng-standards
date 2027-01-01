@@ -1,0 +1,11 @@
+#!/bin/sh
+# Print a scoped reference for this task without changing a project's tracked files.
+set -eu
+upstream="$HOME/.local/share/minder/upstream"
+case "${1:-}" in
+  marketing) file="$upstream/hallmark/skills/hallmark/SKILL.md" ;;
+  app) file="$upstream/no-slop-ui/SKILL.md" ;;
+  *) echo 'Usage: minder-surface app|marketing' >&2; exit 2 ;;
+esac
+test -s "$file" || { echo 'Optional local guide is not installed.' >&2; exit 1; }
+printf '%s\n' "$file"
