@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Measure a command, inspect local changes and evaluate recorded proof."""
+import argparse
+import ast
+from datetime import datetime, timedelta, timezone
+import fnmatch
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import time
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def load(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
+
+
+def fields(obj, *names):
+    if not isinstance(obj, dict) or obj.keys() != set(names):
+        raise ValueError(f"expected object with keys {', '.join(names)}")
+
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def check_sha(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value):
+        raise ValueError("expected full lowercase commit ID")
+
+
+def git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
+    out = subprocess.check_output(
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+         "-c", "core.quotePath=false", "-C", repo, *args], env=env)
+    return out.decode("utf-8", "surrogateescape")
+
+
+def revision(repo, ref="HEAD"):
+    return git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
+
+
+def dirty(repo):
+    return bool(git(repo, "status", "--porcelain", "--untracked-files=normal",
+                    "--ignore-submodules=none"))
+
+
+def sample(command, repo, timeout):
+    start = time.monotonic()
+    proc = subprocess.Popen(command, cwd=repo, start_new_session=True, stdout=sys.stderr)
+    expired = False
+    try:
+        proc.wait(timeout=timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as error:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        if not isinstance(error, subprocess.TimeoutExpired):
+            raise
+        expired = True
+    return dict(duration_s=time.monotonic() - start, exit_code=proc.returncode, timed_out=expired)
+
+
+def summary(runs):
+    if not isinstance(runs, list) or not runs:
+        raise ValueError("expected one or more runs")
+    durations = []
+    passed = 0
+    for run in runs:
+        fields(run, "duration_s", "exit_code", "timed_out")
+        d = run["duration_s"]
+        if (type(d) not in (float, int) or not math.isfinite(d) or d < 0
+                or type(run["exit_code"]) is not int or type(run["timed_out"]) is not bool):
+            raise ValueError("invalid sample")
+        durations.append(d)
+        passed += run["exit_code"] == 0 and not run["timed_out"]
+    return dict(count=len(runs), passed=passed, failed=len(runs) - passed,
+                mean_s=statistics.mean(durations), median_s=statistics.median(durations),
+                stdev_s=statistics.stdev(durations) if len(runs) > 1 else 0,
+                min_s=min(durations), max_s=max(durations))
+
+
+def run(args):
+    if not args.command or args.command[0] != "--" or len(args.command) < 2:
+        raise ValueError("supply -- EXEC [ARG ...]")
+    command = args.command[1:]
+    sha = revision(args.repo)
+    changed = dirty(args.repo)
+    runs = []
+    for _ in range(args.repeat):
+        runs.append(sample(command, args.repo, args.timeout))
+        if revision(args.repo) != sha:
+            raise ValueError("HEAD changed while measuring")
+    stats = summary(runs)
+    data = dict(schema=1, repo=str(args.repo), sha=sha, dirty=changed or dirty(args.repo),
+                command=command, timeout=args.timeout, runs=runs, summary=stats)
+    if args.output:
+        args.output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return data, int(stats["failed"] > 0)
+
+
+def measurement(path):
+    data = load(path)
+    fields(data, "schema", "repo", "sha", "dirty", "command", "timeout", "runs", "summary")
+    check_sha(data["sha"])
+    command = data["command"]
+    if (type(data["schema"]) is not int or data["schema"] != 1
+            or not nonempty(data["repo"]) or type(data["dirty"]) is not bool
+            or type(data["timeout"]) is not int or data["timeout"] < 1
+            or not isinstance(command, list) or not command or not nonempty(command[0])
+            or not all(isinstance(arg, str) for arg in command)):
+        raise ValueError(f"invalid run metadata in {path}")
+    stats = summary(data["runs"])
+    if (stats != data["summary"] or any(type(v) not in (int, float)
+                                         for v in data["summary"].values())):
+        raise ValueError(f"summary differs from samples in {path}")
+    if stats["failed"]:
+        raise ValueError(f"failed or timed out runs in {path}")
+    return data
+
+
+def compare(args):
+    a, b = map(measurement, (args.before, args.after))
+    changed = a["command"] != b["command"]
+    if changed and not args.allow_command_change:
+        raise ValueError("commands differ (use --allow-command-change for intentional changes)")
+    before, after = a["summary"], b["summary"]
+    if before["count"] != after["count"] or a["timeout"] != b["timeout"]:
+        raise ValueError("sample counts and timeouts must match")
+    delta = after["median_s"] - before["median_s"]
+    pct = 100 * delta / before["median_s"] if before["median_s"] else None
+    return dict(before=before, after=after, before_sha=a["sha"], after_sha=b["sha"],
+                delta_s=delta, change_pct=pct, command_changed=changed,
+                repo_changed=a["repo"] != b["repo"], dirty=a["dirty"] or b["dirty"]), 0
+
+
+def audit(args):
+    sha = revision(args.repo)
+    since = datetime.now(timezone.utc) - timedelta(days=args.days)
+    log = git(args.repo, "log", "-z", "--since-as-filter=" + since.isoformat(),
+              "--format=%H%x00%cI%x00%s%x00%b", sha, "--")
+    commits = []
+    if log:
+        entries = iter(log[:-1].split("\0"))
+        for oid, date, subject, body in zip(entries, entries, entries, entries, strict=True):
+            revert = bool(re.match(r"(?i)^revert\b", subject)
+                          or re.search(r"(?m)^This reverts commit [0-9a-f]+", body))
+            commits.append(dict(sha=oid, date=date, subject=subject, revert=revert))
+    friction = {}
+    for name in ("todo-fix-slowness.md", ".minder/dev-friction.md"):
+        path = args.repo / name
+        if path.is_file() and path.resolve() == path:
+            friction[name] = path.read_text(encoding="utf-8")
+    return dict(repo=str(args.repo), sha=sha, days=args.days, commits=commits,
+                reverts=[c["sha"] for c in commits if c["revert"]], friction=friction), 0
+
+
+SLOP = re.compile(
+    r"^\s*(?://+|#+|/\*+|\*+|<!--|--)\s*(?:as an ai (?:language )?model\b"
+    r"|(?:insert )?your code (?:goes )?here\b"
+    r"|(?:the )?rest of (?:the )?code (?:remains|is) unchanged\b)", re.I)
+GATES = ("billing", "auth_secrets_prod", "destructive", "public_launch")
+
+
+def boundaries(path):
+    if not path:
+        return []
+    config = load(path)
+    fields(config, "boundaries")
+    if not isinstance(config["boundaries"], list):
+        raise ValueError("expected a list of boundaries")
+    seen = {"em-dash", "comment-slop"}
+    result = []
+    for entry in config["boundaries"]:
+        fields(entry, "id", "path", "pattern")
+        if not all(map(nonempty, entry.values())) or entry["id"] in seen:
+            raise ValueError("boundary fields must be nonblank and IDs unique")
+        seen.add(entry["id"])
+        result.append((entry["id"], entry["path"], re.compile(entry["pattern"])))
+    return result
+
+
+def added_lines(repo, base):
+    if git(repo, "ls-files", "-u", "-z"):
+        raise ValueError("resolve unmerged paths before linting")
+    patch = git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                "--find-renames", "--unified=0", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/",
+                "--ignore-submodules=all", base, "--")
+    remaining = 0
+    for text in patch.split("\n"):
+        if remaining:
+            if text.startswith(("+", " ")):
+                if text.startswith("+"):
+                    yield name, line, text[1:].removesuffix("\r")
+                line += 1
+                remaining -= 1
+        elif text.startswith("+++ "):
+            name = text[4:].rstrip("\t")
+            if name.startswith('"'):
+                name = ast.literal_eval(name)
+            name = name.removeprefix("b/")
+        elif text.startswith("@@ "):
+            hunk = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", text)
+            if not hunk:
+                raise ValueError("invalid git hunk")
+            line, remaining = int(hunk[1]), int(hunk[2] or 1)
+    if remaining:
+        raise ValueError("incomplete git hunk")
+    for name in git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0"):
+        path = repo / name
+        if not name or path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as source:
+            if b"\0" in source.read(8000):
+                continue
+            source.seek(0)
+            for line, data in enumerate(source, 1):
+                yield name, line, data.rstrip(b"\r\n").decode("utf-8", "surrogateescape")
+
+
+def lint(args):
+    base = revision(args.repo, args.base)
+    rules = boundaries(args.rules)
+    findings = []
+    for name, line, text in added_lines(args.repo, base):
+        ids = []
+        if "\u2014" in text:
+            ids.append("em-dash")
+        if SLOP.search(text):
+            ids.append("comment-slop")
+        for rule, path, pattern in rules:
+            if fnmatch.fnmatchcase(name, path) and pattern.search(text):
+                ids.append(rule)
+        findings.extend(dict(rule=rule, path=name, line=line) for rule in ids)
+    return dict(base=base, findings=findings), int(bool(findings))
+
+
+def land(args):
+    proof = load(args.proof)
+    fields(proof, "sha", "ci", "runtime", "review", "gates")
+    check_sha(proof["sha"])
+    fields(proof["gates"], *GATES)
+    reasons = []
+    if not args.owned:
+        reasons.append("ownership not declared")
+    for gate in GATES:
+        if type(proof["gates"][gate]) is not bool:
+            raise ValueError(f"gate {gate} requires a boolean")
+        if proof["gates"][gate]:
+            reasons.append(gate)
+    sha = revision(args.repo)
+    if proof["sha"] != sha:
+        reasons.append("stale proof")
+    for name in ("ci", "runtime", "review"):
+        record = proof[name]
+        fields(record, "sha", "status", "evidence")
+        check_sha(record["sha"])
+        if record["status"] not in ("pass", "fail", "pending") or not nonempty(record["evidence"]):
+            raise ValueError(f"invalid {name} status or evidence")
+        if record["sha"] != sha:
+            reasons.append(f"stale {name}")
+        if record["status"] != "pass":
+            reasons.append(f"{name} {record['status']}")
+    if dirty(args.repo):
+        reasons.append("dirty worktree")
+    if revision(args.repo) != sha:
+        reasons.append("HEAD changed")
+    return dict(sha=sha, decision="handoff" if reasons else "eligible", reasons=reasons), int(bool(reasons))
+
+
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(required=True)
+
+    def command(fn, description):
+        sub = commands.add_parser(fn.__name__, help=description, allow_abbrev=False)
+        sub.set_defaults(action=fn)
+        if fn != compare:
+            sub.add_argument("--repo", required=True, type=Path)
+        return sub
+
+    sub = command(run, "measure an executable and its arguments")
+    sub.add_argument("--repeat", type=positive, default=10)
+    sub.add_argument("--timeout", type=positive, default=900, help="seconds per run")
+    sub.add_argument("--output", type=Path)
+    sub.add_argument("command", nargs=argparse.REMAINDER, metavar="-- EXEC ARG...")
+    sub = command(compare, "compare median wall times")
+    sub.add_argument("before", type=Path)
+    sub.add_argument("after", type=Path)
+    sub.add_argument("--allow-command-change", action="store_true")
+    sub = command(audit, "inspect local history and friction notes")
+    sub.add_argument("--days", type=positive, default=30)
+    sub = command(lint, "check added lines against local rules")
+    sub.add_argument("--base", default="HEAD")
+    sub.add_argument("--rules", type=Path)
+    sub = command(land, "report proof eligibility without merging or pushing")
+    sub.add_argument("--proof", type=Path, required=True)
+    sub.add_argument("--owned", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.action != compare:
+            args.repo = args.repo.resolve(strict=True)
+            if git(args.repo, "rev-parse", "--show-toplevel").rstrip("\n") != str(args.repo):
+                raise ValueError("--repo must be the Git worktree root")
+        result, status = args.action(args)
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return status
+    except (ValueError, OSError, subprocess.CalledProcessError, OverflowError, re.error) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

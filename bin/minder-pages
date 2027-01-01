@@ -1,0 +1,67 @@
+#!/usr/bin/env node
+// Local browser proof. No persistent profile, external destinations or form submissions.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { chromium } = require(path.join(process.env.MINDER_BROWSER_DIR || path.join(os.homedir(), '.local/share/minder/browser'), 'node_modules/playwright'));
+const assert = require('node:assert/strict');
+
+async function main() {
+  const [manifest, out, ...extra] = process.argv.slice(2);
+  assert(manifest && out && !extra.length, 'Usage: minder-pages MANIFEST.json NEW_OUTPUT_DIR');
+  const { origin, pages } = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  const base = new URL(origin);
+  assert(['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname)
+    && base.protocol === 'http:' && !base.username && !base.password
+    && base.href === base.origin + '/', 'Use a loopback HTTP origin');
+  assert(Array.isArray(pages) && pages.length, 'No pages specified');
+  for (const entry of pages) {
+    assert(typeof entry.path === 'string' && entry.path.startsWith('/')
+      && new URL(entry.path, base).origin === base.origin, 'Invalid local path');
+    assert(typeof entry.heading === 'string' && entry.heading.trim(), 'Expected a heading');
+  }
+  fs.mkdirSync(out, {mode: 0o700});
+  const browser = await chromium.launch({headless: true});
+  const errors = [];
+  try {
+    for (const [index, entry] of pages.entries()) {
+      for (const width of [390, 1280]) {
+        const label = String(index + 1) + '-' + width;
+        const ctx = await browser.newContext({viewport: {width, height: 800},
+          reducedMotion: 'reduce', serviceWorkers: 'block'});
+        try {
+          await ctx.route('**/*', route => {
+            const req = route.request();
+            return new URL(req.url()).origin === base.origin && ['GET', 'HEAD'].includes(req.method())
+              ? route.continue() : route.abort();
+          });
+          await ctx.routeWebSocket('**/*', ws => ws.close());
+          const page = await ctx.newPage();
+          page.setDefaultTimeout(10000);
+          page.on('pageerror', e => errors.push(label + ': ' + e.message));
+          const url = new URL(entry.path, base).href;
+          const result = await page.goto(url, {waitUntil: 'domcontentloaded'});
+          assert(result && result.ok(), 'HTTP ' + result?.status());
+          await page.getByRole('heading', {name: entry.heading, exact: true}).first().waitFor();
+          if (entry.action) await page.getByRole(entry.action.role,
+            {name: entry.action.name, exact: true}).first().waitFor();
+          await page.evaluate(() => document.fonts.ready);
+          assert.equal(page.url(), url, 'Unexpected redirect');
+          fs.writeFileSync(path.join(out, label + '.yml'), await page.locator('body').ariaSnapshot());
+          await page.screenshot({path: path.join(out, label + '.png'), fullPage: true, animations: 'disabled'});
+          assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+            'Horizontal overflow');
+          console.log(label, entry.path, 'verified');
+        } catch (e) {
+          errors.push(label + ': ' + e.message);
+        } finally {
+          await ctx.close();
+        }
+      }
+    }
+    if (errors.length) throw new Error(errors.join('\n'));
+  } finally {
+    await browser.close();
+  }
+}
+main().catch(error => {console.error(error.message); process.exitCode = 1;});
